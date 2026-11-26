@@ -46,7 +46,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -57,6 +57,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
     , knownDataTables(std::move(dataTables))
+    , preserveExecutablePreinit(preserveExecutablePreinit)
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -81,7 +82,8 @@ std::string RelinkerPipeline::relocationTypeName(std::uint32_t type) {
 }
 
 RelinkResult RelinkerPipeline::Relink() {
-    const auto inputType = elfReader->ReadHeader().Type;
+    const auto inputHeader = elfReader->ReadHeader();
+    const auto inputType = inputHeader.Type;
     if (inputType == kEtRel)
         throw RelinkerException("ET_REL relocatable inputs are not supported");
     if (inputType == kEtNone)
@@ -192,6 +194,8 @@ RelinkResult RelinkerPipeline::Relink() {
         case DT_OS_RELAENT: name = "DT_OS_RELAENT"; break;
         case DT_RELAENT: name = "DT_RELAENT"; break;
         case DT_OS_SYMTABSZ: name = "DT_OS_SYMTABSZ"; break;
+        case DT_PREINIT_ARRAY: name = "DT_PREINIT_ARRAY"; break;
+        case DT_PREINIT_ARRAYSZ: name = "DT_PREINIT_ARRAYSZ"; break;
         }
         std::optional<std::uint64_t> value;
         for (const auto& t : dynTags) {
@@ -770,6 +774,12 @@ RelinkResult RelinkerPipeline::Relink() {
         pltCount = compacted.SlotCount;
     }
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
+    if (preserveExecutablePreinit && inputType == ET_DYN
+        && (inputHeader.OsAbi == ELFOSABI_NONE || inputHeader.OsAbi == ELFOSABI_GNU)
+        && !hasSceDynlibData && hasTag(DT_PREINIT_ARRAY) && hasTag(DT_PREINIT_ARRAYSZ)) {
+        dynSection.PreinitArray = Domain::ExecutablePreinitArray{
+            getTagValue(DT_PREINIT_ARRAY), getTagValue(DT_PREINIT_ARRAYSZ)};
+    }
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
         if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) dynSection.UnmatchedImportModules.insert(std::move(declared));
