@@ -9,6 +9,7 @@
 #include <io/BufferUtils.hpp>
 #include <nid/NidCompute.hpp>
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -450,9 +451,27 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     if (_fixedBase)
         RequireOnlyDependencies(dynSection.DynamicSegmentData);
     RequireLoaded(originalHeaders, Io::ReadU64(sourceElf, kEhdrEntryOffset), 1, PF_X, "e_entry");
-    for (const auto& [relocationTable, name] : {std::pair{&dynSection.RelaData, "RELA r_offset"}, std::pair{&dynSection.RelaPltData, "JMPREL r_offset"}})
-        for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize)
-            RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), PF_W, name);
+    std::map<std::uint64_t, std::uint64_t> copyRanges;
+    const auto rejectCopyOverlap = [&](const std::uint64_t target, const std::uint64_t size) {
+        const auto next = copyRanges.lower_bound(target);
+        if ((next != copyRanges.end() && next->first - target < size)
+            || (next != copyRanges.begin() && target - std::prev(next)->first < std::prev(next)->second))
+            throw Domain::RelinkerException("Overlapping COPY relocation target", target);
+    };
+    for (const auto& copy : dynSection.CopyRelocations) {
+        RequireLoaded(originalHeaders, copy.Address, copy.Size, PF_W, "COPY r_offset");
+        rejectCopyOverlap(copy.Address, copy.Size);
+        copyRanges.emplace(copy.Address, copy.Size);
+    }
+    for (const auto& [relocationTable, name] : {std::pair{&dynSection.RelaData, "RELA r_offset"}, std::pair{&dynSection.RelaPltData, "JMPREL r_offset"}}) {
+        for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize) {
+            const auto target = Io::ReadU64(*relocationTable, entry);
+            const auto size = RelocationWidth(*relocationTable, entry);
+            RequireLoaded(originalHeaders, target, size, PF_W, name);
+            if (!copyRanges.empty() && static_cast<std::uint32_t>(Io::ReadU64(*relocationTable, entry + 8)) != R_X86_64_NONE)
+                rejectCopyOverlap(target, size);
+        }
+    }
     if (!dynSection.RelaPltData.empty())
         RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, lazyBinding ? PF_W : 0U, "DT_PLTGOT");
     const auto traced = _traceImports ? TracedImports(dynSection) : std::vector<TracedImport>{};
@@ -663,6 +682,18 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     const auto relaOff = static_cast<std::uint64_t>(buf.size());
     auto relocations = table(dynSection.RelaData, true);
+    if (!dynSection.CopyRelocations.empty()) {
+        std::vector<std::uint32_t> outputIndices(numDefined);
+        for (std::uint32_t index = 0; index < numDefined; ++index)
+            outputIndices[symHashes[index].first - firstDefined] = symoffset + index;
+        for (const auto& copy : dynSection.CopyRelocations) {
+            if (copy.SymbolIndex < firstDefined || copy.SymbolIndex - firstDefined >= numDefined)
+                throw Domain::RelinkerException("COPY relocation does not reference a defined symbol", copy.Address);
+            Io::AppendU64(relocations, address(copy.Address));
+            Io::AppendU64(relocations, static_cast<std::uint64_t>(outputIndices[copy.SymbolIndex - firstDefined]) << 32 | R_X86_64_COPY);
+            Io::AppendI64(relocations, 0);
+        }
+    }
     const auto traceRelocation = relocations.size();
     if (_traceImports) {
         Io::AppendU64(relocations, 0);

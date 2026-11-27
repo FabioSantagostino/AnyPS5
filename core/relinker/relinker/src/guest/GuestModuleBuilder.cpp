@@ -266,6 +266,19 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     };
     const auto declaresHost = [&](const std::string& library) { return !windows && !library.empty() && findGuest(library) == guestNames.end(); };
     if (dynamic.DynSymData.size() % 24 != 0) throw Domain::RelinkerException("Invalid executable symbol table");
+    if (!dynamic.CopyRelocations.empty()) {
+        std::set<VirtualAddress> copyAddresses;
+        for (const auto& copy : dynamic.CopyRelocations) copyAddresses.insert(copy.Address);
+        for (std::size_t offset = 24; offset < dynamic.DynSymData.size(); offset += 24) {
+            const auto section = Io::ReadU16(dynamic.DynSymData, offset + 6);
+            const auto type = dynamic.DynSymData[offset + 4] & 15;
+            if (section == Elfpatcher::SHN_UNDEF || section >= Elfpatcher::SHN_LORESERVE
+                || (type != Elfpatcher::STT_OBJECT && type != Elfpatcher::STT_NOTYPE)
+                || !copyAddresses.contains(Io::ReadU64(dynamic.DynSymData, offset + 8))) continue;
+            const auto name = SymbolName(dynamic, offset / 24);
+            if (exports.contains(name)) throw Domain::RelinkerException("COPY relocation against a bundled guest export is not supported: " + name);
+        }
+    }
     std::vector<std::string> executableModules(dynamic.DynSymData.size() / 24);
     std::vector<bool> executableReferences(executableModules.size());
     std::set<std::size_t> executableProviders;

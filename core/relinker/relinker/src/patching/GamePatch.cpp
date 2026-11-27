@@ -610,6 +610,9 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
     for (const auto& range : patched) {
         relaViolation(writers.RelaData, "RelaData", range);
         relaViolation(writers.RelaPltData, "RelaPltData", range);
+        for (const auto& copy : writers.CopyRelocations)
+            if (Overlaps(range.VirtualAddress, range.Length, copy.Address, copy.Size))
+                throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps COPY relocation target at va=" + HexValue(copy.Address), range.Offset);
     }
     for (const auto& range : patched)
         for (const auto& site : sites)

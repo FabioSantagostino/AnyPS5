@@ -103,6 +103,12 @@ struct RelinkerException : std::runtime_error {
         : std::runtime_error(message), FailureOffset(failureOffset), HasFailureOffset(true) {}
 };
 
+struct ExecutableCopyRelocation {
+    VirtualAddress Address;
+    ByteCount Size;
+    std::uint32_t SymbolIndex;
+};
+
 struct SysVDynamicSection {
     std::vector<std::uint8_t> DynamicSegmentData;
     std::vector<std::uint8_t> DynSymData;
@@ -115,6 +121,7 @@ struct SysVDynamicSection {
     std::set<VirtualAddress> NamedImports;
     std::set<std::string> UnmatchedImportModules;
     std::vector<std::string> NeededLibraries;
+    std::vector<ExecutableCopyRelocation> CopyRelocations;
 };
 
 struct CallRegistryEntry {
