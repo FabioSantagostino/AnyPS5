@@ -347,8 +347,9 @@ RelinkResult RelinkerPipeline::Relink() {
                     throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", table);
                 lastBucket = std::max<std::uint64_t>(lastBucket, bucket);
             }
-            symbolCount = firstSymbol;
-            if (lastBucket != 0) {
+            if (lastBucket == 0) {
+                symbolCount = elfReader->ReadDynamicSymbolCount(dynSymTabOffset, firstSymbol);
+            } else {
                 const std::uint64_t chains = buckets + static_cast<std::uint64_t>(bucketCount) * 4;
                 symbolCount = lastBucket;
                 while ((readHashWord(chains + (symbolCount - firstSymbol) * 4) & 1) == 0)

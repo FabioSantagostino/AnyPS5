@@ -11,6 +11,7 @@ DT_GNU_HASH = 0x6FFFFEF5
 HASH = 0x800
 SYMBOLS = 0x620
 STRINGS = 0x900
+IMPORT_STRINGS = b"\0lib.so\0symbol\0"
 
 
 def name_hash(name):
@@ -24,7 +25,7 @@ def image(names=("alpha", "bravo", "charlie"), bucket_count=3):
     elf = fixture(os_tags=False)
     struct.pack_into("<H", elf, 56, 2)
     names = sorted(names, key=lambda name: name_hash(name) % bucket_count)
-    strings = bytearray(b"\0lib.so\0symbol\0")
+    strings = bytearray(IMPORT_STRINGS)
     buckets = [0] * bucket_count
     chains = []
     bloom = 0
@@ -60,6 +61,18 @@ def image(names=("alpha", "bravo", "charlie"), bucket_count=3):
     return elf
 
 
+def import_only_image():
+    elf = image(names=(), bucket_count=1)
+    struct.pack_into("<III", elf, HASH + 4, 1, 1, 0)
+    elf[SYMBOLS + 24 + 4] = 0x12
+    struct.pack_into("<Q", elf, 40, len(elf))
+    struct.pack_into("<HHH", elf, 58, 64, 3, 0)
+    elf.extend(bytes(64))
+    elf.extend(struct.pack("<IIQQQQIIQQ", 0, 11, 2, SYMBOLS, SYMBOLS, 48, 2, 1, 8, 24))
+    elf.extend(struct.pack("<IIQQQQIIQQ", 0, 3, 2, STRINGS, STRINGS, len(IMPORT_STRINGS), 0, 0, 1, 0))
+    return elf
+
+
 def run(relinker, work, name, elf, error=None):
     source = work / (name + ".elf")
     output = work / (name + ".exe")
@@ -84,6 +97,10 @@ def main():
         run(relinker, work, "one-chain", image(bucket_count=1))
         run(relinker, work, "no-hashed-symbols", image(names=()))
         run(relinker, work, "one-symbol", image(names=("alpha",)))
+        run(relinker, work, "empty-hash-with-import", import_only_image())
+        elf = import_only_image()
+        struct.pack_into("<Q", elf, 0x708, (2 << 32) | 7)
+        run(relinker, work, "empty-hash-relocation-past-symbols", elf, "Symbol table entry out of bounds")
 
         for name, offset in (("zero-buckets", 0), ("zero-bloom", 8), ("zero-first-symbol", 4)):
             elf = image()
