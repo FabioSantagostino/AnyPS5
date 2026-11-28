@@ -29,6 +29,11 @@ constexpr std::uint16_t kEtRel = 1;
 constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
+constexpr std::int64_t kDtVersym = 0x6ffffff0;
+constexpr std::uint8_t kSttGnuIfunc = 10;
+constexpr std::uint8_t kStbGnuUnique = 10;
+constexpr std::uint16_t kVersymIndexMask = 0x7fff;
+constexpr std::uint16_t kVerNdxGlobal = 1;
 
 const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
     const NidReference* candidate = nullptr;
@@ -46,7 +51,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables, const bool standardExecutableExports)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -57,6 +62,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
     , knownDataTables(std::move(dataTables))
+    , standardExecutableExports(standardExecutableExports)
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -309,6 +315,17 @@ RelinkResult RelinkerPipeline::Relink() {
     const auto relrRelocations = ReadRelrRelocations(raw, programHeaders, dynTags);
     const std::optional<ByteCount> dynSymTabSize = hasTag(DT_OS_SYMTABSZ)
         ? std::optional<ByteCount>(getTagValue(DT_OS_SYMTABSZ)) : std::nullopt;
+    const bool hashExecutableExports = standardExecutableExports && inputType == ET_DYN && !hasSceDynlibData
+        && !dynSymTabSize && hasTag(DT_SYMTAB) && hasTag(DT_STRTAB) && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH));
+    const auto fileBackedTableCapacity = [&](const VirtualAddress address, const FileByteOffset offset) -> ByteCount {
+        for (const auto& segment : programHeaders) {
+            if (segment.Type != PT_LOAD || address < segment.MappedAddress) continue;
+            const auto relative = address - segment.MappedAddress;
+            if (relative < segment.FileSize && segment.Offset + relative == offset)
+                return segment.FileSize - relative;
+        }
+        return 0;
+    };
     std::optional<ByteCount> dynSymTabBound = dynSymTabSize;
     if (hasSceDynlibData && hasTag(DT_OS_SYMTAB)) {
         if (dynSymTabOffset < sceTableBase || dynSymTabOffset - sceTableBase > sceTableSize)
@@ -318,22 +335,26 @@ RelinkResult RelinkerPipeline::Relink() {
             dynSymTabBound = sceSymTabSize;
     }
     if (!dynSymTabBound && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH))) {
+        const bool sysvHash = hasTag(DT_HASH);
+        const auto address = getTagValue(sysvHash ? DT_HASH : DT_GNU_HASH);
+        const FileByteOffset table = elfReader->TranslateVirtualAddress(address);
+        const FileByteOffset hashEnd = hashExecutableExports ? table + fileBackedTableCapacity(address, table) : raw.size();
         const auto readHashWord = [&](const FileByteOffset offset) {
-            if (offset > raw.size() || raw.size() - offset < 4)
+            if (offset > hashEnd || hashEnd - offset < 4)
                 throw RelinkerException("Dynamic symbol table: unmapped address", offset);
             std::uint32_t word = 0;
             std::memcpy(&word, raw.data() + offset, sizeof(word));
             return word;
         };
         std::uint64_t symbolCount = 0;
-        if (hasTag(DT_HASH)) {
-            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_HASH));
+        if (sysvHash) {
             const auto bucketCount = readHashWord(table);
             symbolCount = readHashWord(table + 4);
             if (bucketCount == 0 || symbolCount == 0)
                 throw RelinkerException("Dynamic symbol table: invalid SysV hash header", table);
+            if (hashExecutableExports && 8 + (bucketCount + symbolCount) * 4 > hashEnd - table)
+                throw RelinkerException("Dynamic symbol hash table exceeds its file-backed PT_LOAD segment", table);
         } else {
-            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_GNU_HASH));
             const auto bucketCount = readHashWord(table);
             const auto firstSymbol = readHashWord(table + 4);
             const auto bloomCount = readHashWord(table + 8);
@@ -359,6 +380,10 @@ RelinkResult RelinkerPipeline::Relink() {
         dynSymTabBound = symbolCount * symEntSize;
     }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
+    if (hashExecutableExports && *dynSymTabBound > fileBackedTableCapacity(getTagValue(DT_SYMTAB), dynSymTabOffset))
+        throw RelinkerException("Dynamic symbol table: unmapped address range", dynSymTabOffset);
+    if (hashExecutableExports && dynStrTabSize > fileBackedTableCapacity(getTagValue(DT_STRTAB), dynStrTabOffset))
+        throw RelinkerException("Dynamic string table exceeds its file-backed PT_LOAD segment", dynStrTabOffset);
 
     if (dynStrTabOffset > raw.size() || dynStrTabSize > raw.size() - dynStrTabOffset)
         throw RelinkerException("Dynamic string table is out of bounds", dynStrTabOffset);
@@ -654,28 +679,44 @@ RelinkResult RelinkerPipeline::Relink() {
 
     std::vector<std::pair<ByteCount, std::string>> exportedSymbols;
     std::vector<VirtualAddress> exportedFunctions;
-    if (hasTag(DT_OS_SYMTABSZ)) {
-        const auto symbolBytes = getTagValue(DT_OS_SYMTABSZ);
+    const auto exportSymbolBytes = hashExecutableExports ? dynSymTabBound : dynSymTabSize;
+    if (exportSymbolBytes) {
+        const auto symbolBytes = *exportSymbolBytes;
         if (symbolBytes % symEntSize != 0 || dynSymTabOffset > raw.size() || symbolBytes > raw.size() - dynSymTabOffset)
             throw RelinkerException("Invalid executable dynamic symbol table size");
+        std::optional<FileByteOffset> versionOffset;
+        if (hashExecutableExports && hasTag(kDtVersym)) {
+            const auto address = getTagValue(kDtVersym);
+            versionOffset = elfReader->TranslateVirtualAddress(address);
+            if (symbolBytes / symEntSize * sizeof(std::uint16_t) > fileBackedTableCapacity(address, *versionOffset))
+                throw RelinkerException("Dynamic symbol version table exceeds its file-backed PT_LOAD segment", *versionOffset);
+        }
         std::map<std::string, const std::uint8_t*> exportEntries;
         for (ByteCount off = symEntSize; off < symbolBytes; off += symEntSize) {
             const auto* symbol = raw.data() + dynSymTabOffset + off;
             std::uint16_t section = 0;
             std::memcpy(&section, symbol + 6, sizeof(section));
-            if (section == 0 || (symbol[4] >> 4) == 0 || (symbol[5] & 3) == 1 || (symbol[5] & 3) == 2) continue;
+            const auto binding = symbol[4] >> 4;
+            const auto type = symbol[4] & 15;
+            if (section == SHN_UNDEF || binding == STB_LOCAL || (symbol[5] & 3) == 1 || (symbol[5] & 3) == 2) continue;
+            if (hashExecutableExports && (type == kSttGnuIfunc || binding == kStbGnuUnique)) continue;
+            if (versionOffset) {
+                std::uint16_t version = 0;
+                std::memcpy(&version, raw.data() + *versionOffset + off / symEntSize * sizeof(version), sizeof(version));
+                if ((version & kVersymIndexMask) != kVerNdxGlobal) continue;
+            }
             std::uint32_t sourceName = 0;
             std::memcpy(&sourceName, symbol, sizeof(sourceName));
+            if (hashExecutableExports && sourceName == 0) continue;
             auto name = readCStr(sourceName);
-            name.resize(name.find('#') == std::string::npos ? name.size() : name.find('#'));
+            if (!hashExecutableExports) name = name.substr(0, name.find('#'));
             const FileByteOffset entryOffset = dynSymTabOffset + off;
-            const auto type = symbol[4] & 15;
             if (name.empty())
                 throw RelinkerException("Empty executable export name", entryOffset);
-            if ((symbol[4] >> 4) > STB_WEAK || (symbol[5] & ~3) != 0 || (type != STT_NOTYPE && type != STT_OBJECT && type != STT_FUNC && type != STT_TLS))
+            if (binding > STB_WEAK || (symbol[5] & ~3) != 0 || (type != STT_NOTYPE && type != STT_OBJECT && type != STT_FUNC && type != STT_TLS))
                 throw RelinkerException("Unsupported executable export attributes: " + name, entryOffset);
             if (const auto [previous, inserted] = exportEntries.emplace(name, symbol); !inserted && std::memcmp(previous->second + 4, symbol + 4, symEntSize - 4) != 0)
-                throw RelinkerException("Conflicting executable exports after stripping #: " + name, entryOffset);
+                throw RelinkerException((hashExecutableExports ? "Conflicting executable exports: " : "Conflicting executable exports after stripping #: ") + name, entryOffset);
             std::uint64_t value = 0;
             std::uint64_t size = 0;
             std::memcpy(&value, symbol + 8, sizeof(value));
@@ -694,10 +735,12 @@ RelinkResult RelinkerPipeline::Relink() {
                     throw RelinkerException("Unsupported executable export section: " + name, entryOffset);
                 const std::uint32_t flags = type == STT_FUNC ? PF_X : 0;
                 const bool functionRoot = functionSymbolRoots && type == STT_FUNC;
-                const auto extent = functionRoot ? 1 : std::max<std::uint64_t>(size, 1);
+                const bool addressMarker = hashExecutableExports && (type == STT_NOTYPE || type == STT_OBJECT) && size == 0;
+                const auto extent = addressMarker ? 0 : functionRoot ? 1 : std::max<std::uint64_t>(size, 1);
                 const bool mapped = std::any_of(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& ph) {
-                    return ph.Type == PT_LOAD && (ph.Flags & flags) == flags && value >= ph.MappedAddress &&
-                           value - ph.MappedAddress < (functionRoot ? ph.FileSize : ph.MemorySize) && extent <= (functionRoot ? ph.FileSize : ph.MemorySize) - (value - ph.MappedAddress);
+                    const auto limit = functionRoot ? ph.FileSize : ph.MemorySize;
+                    return ph.Type == PT_LOAD && limit != 0 && (ph.Flags & flags) == flags && value >= ph.MappedAddress &&
+                           value - ph.MappedAddress <= limit && extent <= limit - (value - ph.MappedAddress);
                 });
                 if (!mapped) {
                     std::ostringstream message;
@@ -708,7 +751,6 @@ RelinkResult RelinkerPipeline::Relink() {
                 }
             }
             exportedSymbols.emplace_back(off, std::move(name));
-            const auto binding = symbol[4] >> 4;
             if ((binding == STB_GLOBAL || binding == STB_WEAK) && type == STT_FUNC && section != SHN_ABS)
                 exportedFunctions.push_back(value);
         }

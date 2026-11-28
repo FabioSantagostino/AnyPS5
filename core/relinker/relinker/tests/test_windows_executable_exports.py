@@ -8,9 +8,10 @@ import tempfile
 
 from guest_import_fixtures import dynamic
 from test_guest_intel_trampolines import main_fixture, pe_sections
+from test_linux_executable_exports import DT_GNU_HASH, DT_HASH, DT_OS_SYMTABSZ, elf_hash, gnu_hash
 
 
-def fixture(symbols, tls=False):
+def fixture(symbols, tls=False, hash_tag=None, versions=None):
     image = main_fixture()
     image[0x4020:0x4026] = b'\xb8\x2b\0\0\0\xc3'
     struct.pack_into('<Q', image, 0x4f00, 0x123456789abcdef0)
@@ -20,11 +21,45 @@ def fixture(symbols, tls=False):
         offset = len(strings)
         strings.extend(name.encode() + b'\0')
         table.extend(struct.pack('<IBBHQQ', offset, info, visibility, section, value, size))
+    if versions is not None:
+        assert len(versions) == len(symbols)
+        definitions = sorted({version & 0x7fff for version in versions if (version & 0x7fff) > 1} | {1})
+        for index, version in enumerate(definitions):
+            name = 'fixture' if version == 1 else f'V{version}'
+            offset = len(strings)
+            strings.extend(name.encode() + b'\0')
+            next_definition = 28 if index + 1 < len(definitions) else 0
+            struct.pack_into('<HHHHIIIII', image, 0x4d00 + index * 28,
+                             1, int(version == 1), version, 1, elf_hash(name), 20, next_definition, offset, 0)
+        struct.pack_into(f'<{len(symbols) + 1}H', image, 0x4c80, 0, *versions)
     image[0x4800:0x4800 + len(strings)] = strings
     image[0x4a00:0x4a00 + len(table)] = table
-    struct.pack_into('<II', image, 0x4e00, 1, len(table) // 24)
     tags = [(5, 0x4800), (10, len(strings)), (6, 0x4a00), (11, 24),
-            (4, 0x4e00), (0x6100003f, len(table)), (7, 0x4700), (8, 0), (9, 24)]
+            (7, 0x4700), (8, 0), (9, 24)]
+    if hash_tag == DT_GNU_HASH:
+        first = next((index for index, symbol in enumerate(symbols, 1) if symbol[3]), len(symbols) + 1)
+        hashes = [gnu_hash(symbol[0]) for symbol in symbols[first - 1:]]
+        bloom = 0
+        for value in hashes:
+            bloom |= 1 << (value % 64) | 1 << ((value >> 5) % 64)
+        chains = [value & ~1 for value in hashes]
+        if chains:
+            chains[-1] |= 1
+        struct.pack_into('<IIIIQI', image, 0x4e00, 1, first, 1, 5, bloom, first if hashes else 0)
+        struct.pack_into(f'<{len(chains)}I', image, 0x4e1c, *chains)
+    else:
+        count = len(table) // 24
+        chains = list(range(1, count + 1))
+        chains[0] = chains[-1] = 0
+        struct.pack_into(f'<III{count}I', image, 0x4e00, 1, count, bool(symbols), *chains)
+    tags.append((hash_tag or DT_HASH, 0x4e00))
+    if hash_tag is None:
+        tags.append((DT_OS_SYMTABSZ, len(table)))
+    else:
+        for index in range(2, 6):
+            struct.pack_into('<I', image, 64 + index * 56, 0)
+    if versions is not None:
+        tags.extend(((0x6ffffff0, 0x4c80), (0x6ffffffc, 0x4d00), (0x6ffffffd, len(definitions))))
     dynamic(image, 0x4600, 120, tags)
     if tls:
         struct.pack_into('<IIQQQQQQ', image, 176, 7, 4, 0x4f80, 0x4f80, 0x4f80, 8, 64, 16)
@@ -54,7 +89,7 @@ def exports(pe):
     return result
 
 
-def native_lookup(output):
+def native_lookup(output, end_offset=None):
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
     kernel.LoadLibraryExW.restype = ctypes.c_void_p
@@ -71,6 +106,10 @@ def native_lookup(output):
         data = kernel.GetProcAddress(module, b'data')
         assert data and ctypes.c_uint64.from_address(data).value == 0x123456789abcdef0
         assert not kernel.GetProcAddress(module, b'hidden')
+        if end_offset is not None:
+            assert kernel.GetProcAddress(module, b'image_end') == data + end_offset
+            assert kernel.GetProcAddress(module, b'empty_object') == data + end_offset
+            assert kernel.GetProcAddress(module, b'qualified#literal') == data
     finally:
         assert kernel.FreeLibrary(module)
 
@@ -79,10 +118,10 @@ def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix='anyps5-main-exports-') as directory:
         work = Path(directory)
-        def convert(label, symbols, tls=False):
+        def convert(label, symbols, tls=False, hash_tag=None, versions=None):
             source = work / (label + '.elf')
             output = work / (label + '.exe')
-            source.write_bytes(fixture(symbols, tls))
+            source.write_bytes(fixture(symbols, tls, hash_tag, versions))
             result = subprocess.run([str(relinker), '--windows', '--skip-sce-module',
                                      str(source), str(output)], capture_output=True, text=True, timeout=10)
             return result, output
@@ -103,6 +142,32 @@ def main():
                                                 'protected': 0x10000, 'weak': 0x10020, 'zeta': 0x10000}, actual
         if os.name == 'nt':
             native_lookup(output)
+        standard = [('undefined', 0x12, 0, 0, 0, 0),
+                    ('alpha', 0x12, 0, 1, 0x4000, 6),
+                    symbols[0], *symbols[3:6], symbols[-1],
+                    ('image_end', 0x10, 0, 1, 0x5000, 0),
+                    ('empty_object', 0x11, 0, 1, 0x5000, 0),
+                    ('qualified#literal', 0x11, 0, 1, 0x4f00, 8)]
+        for label, hash_tag in (('sysv-hash', DT_HASH), ('gnu-hash', DT_GNU_HASH)):
+            result, output = convert(label, standard, hash_tag=hash_tag)
+            assert result.returncode == 0, (label, result.stdout, result.stderr)
+            found = exports(output.read_bytes())
+            assert found == {**actual, 'image_end': 0x11000, 'empty_object': 0x11000,
+                             'qualified#literal': 0x10f00}, (label, found)
+            if os.name == 'nt':
+                native_lookup(output, end_offset=0x100)
+            result, output = convert(label + '-empty', standard[:1], hash_tag=hash_tag)
+            assert result.returncode == 0 and exports(output.read_bytes()) == {}, (label, result.stdout, result.stderr)
+        for label, attributes, value, size in (('outside-marker', 0x10, 0x5001, 0),
+                                                ('outside-empty-object', 0x11, 0x5001, 0),
+                                                ('outside-data', 0x11, 0x5000, 1)):
+            result, _ = convert(label, [('outside', attributes, 0, 1, value, size)], hash_tag=DT_GNU_HASH)
+            assert result.returncode != 0 and 'is not inside a PT_LOAD segment' in result.stderr, (result.stdout, result.stderr)
+        mixed = [symbols[0], ('resolver', 0x1a, 0, 1, 0x4000, 6), ('unique', 0xa1, 0, 1, 0x4f00, 8),
+                 ('versioned', 0x12, 0, 1, 0x4000, 6), ('versioned', 0x12, 0, 1, 0x4020, 6)]
+        result, output = convert('mixed-exports', mixed, hash_tag=DT_GNU_HASH, versions=(1, 1, 1, 0x8002, 3))
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert exports(output.read_bytes()) == {'zeta': 0x10000}
         for label, changed, expected in (
                 ('conflict', symbols[:2] + [('alpha#C#B', 0x12, 0, 1, 0x4020, 6)], 'Conflicting executable exports after stripping #: alpha'),
                 ('unmapped', [('bad', 0x11, 0, 1, 0x9000, 6)], 'does not fit inside a PT_LOAD segment'),

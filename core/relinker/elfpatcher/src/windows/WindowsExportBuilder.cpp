@@ -71,7 +71,9 @@ PeDirectory WindowsExportBuilder::BuildExecutable(const Domain::SysVDynamicSecti
             relocations.push_back(rva);
         } else {
             if (type != 0 && type != 1 && type != 2) throw Domain::RelinkerException("Unsupported executable export type: " + symbolName);
-            rva = image.GetRva(symbol.Value, functionSymbolRoots && type == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1));
+            rva = (type == 0 || type == 1) && symbol.Size == 0
+                ? CheckedRva(image.GetRelocatedAddress(symbol.Value) - image.GetImageBase())
+                : image.GetRva(symbol.Value, functionSymbolRoots && type == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1));
         }
         exports.emplace(symbolName, rva);
     }
