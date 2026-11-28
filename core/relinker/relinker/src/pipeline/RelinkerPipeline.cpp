@@ -16,6 +16,7 @@
 #include <tuple>
 #include <utility>
 #include <domain/ImportModule.hpp>
+#include <io/BufferUtils.hpp>
 #include <relinker/parsing/RelrRelocations.hpp>
 
 namespace Relinker {
@@ -29,6 +30,8 @@ constexpr std::uint16_t kEtRel = 1;
 constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
+constexpr std::uint8_t kOsAbiSystemV = 0;
+constexpr std::uint8_t kOsAbiGnu = 3;
 
 const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
     const NidReference* candidate = nullptr;
@@ -46,7 +49,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables, const bool linuxExecutableResolvers)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -57,6 +60,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
     , knownDataTables(std::move(dataTables))
+    , linuxExecutableResolvers(linuxExecutableResolvers)
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -81,7 +85,8 @@ std::string RelinkerPipeline::relocationTypeName(std::uint32_t type) {
 }
 
 RelinkResult RelinkerPipeline::Relink() {
-    const auto inputType = elfReader->ReadHeader().Type;
+    const auto header = elfReader->ReadHeader();
+    const auto inputType = header.Type;
     if (inputType == kEtRel)
         throw RelinkerException("ET_REL relocatable inputs are not supported");
     if (inputType == kEtNone)
@@ -192,6 +197,8 @@ RelinkResult RelinkerPipeline::Relink() {
         case DT_OS_RELAENT: name = "DT_OS_RELAENT"; break;
         case DT_RELAENT: name = "DT_RELAENT"; break;
         case DT_OS_SYMTABSZ: name = "DT_OS_SYMTABSZ"; break;
+        case DT_FLAGS: name = "DT_FLAGS"; break;
+        case DT_FLAGS_1: name = "DT_FLAGS_1"; break;
         }
         std::optional<std::uint64_t> value;
         for (const auto& t : dynTags) {
@@ -469,6 +476,18 @@ RelinkResult RelinkerPipeline::Relink() {
         return definedTlsSymbolValue(symIdx, pos).has_value();
     };
 
+    const bool allowIndirectRelative = linuxExecutableResolvers && inputType == ET_DYN
+        && (header.OsAbi == kOsAbiSystemV || header.OsAbi == kOsAbiGnu) && !hasSceDynlibData && !hasTag(DT_OS_SYMTAB);
+    std::vector<std::pair<VirtualAddress, std::int64_t>> dataResolvers;
+    std::vector<std::pair<VirtualAddress, std::int64_t>> pltResolvers;
+    std::set<VirtualAddress> resolverSlots;
+    const auto requireDistinctResolverSlot = [&](VirtualAddress address, ByteCount width) {
+        const auto next = resolverSlots.lower_bound(address);
+        if ((next != resolverSlots.end() && *next - address < width)
+            || (next != resolverSlots.begin() && address - *std::prev(next) < 8))
+            throw RelinkerException("IRELATIVE target overlaps a relocation", address);
+    };
+
     std::uint64_t ignoredGlobDatAddends = 0;
     auto extractRela = [&](const FileByteOffset relaOff, const ByteCount relaSize, const bool plt) {
         for (ByteCount off = 0; relaSize >= relaEntSize && off <= relaSize - relaEntSize; off += relaEntSize) {
@@ -492,10 +511,35 @@ RelinkResult RelinkerPipeline::Relink() {
                     throw RelinkerException("RELR target overlaps RELA relocation", rOffset);
             }
 
+            if (relType == R_X86_64_IRELATIVE && allowIndirectRelative) {
+                if (unusedFilterLevel != 0)
+                    throw RelinkerException("IRELATIVE relocations require unused-filter=0", pos);
+                if (symIdx != 0)
+                    throw RelinkerException("IRELATIVE relocation has a nonzero symbol index", pos);
+                const bool executable = rAddend >= 0 && std::any_of(programHeaders.begin(), programHeaders.end(), [&](const auto& ph) {
+                    const auto address = static_cast<VirtualAddress>(rAddend);
+                    return ph.Type == PT_LOAD && (ph.Flags & PF_X) != 0 && address >= ph.MappedAddress && address - ph.MappedAddress < ph.FileSize;
+                });
+                if (!executable)
+                    throw RelinkerException("IRELATIVE resolver is outside executable file-backed memory", pos);
+                const bool writable = std::any_of(programHeaders.begin(), programHeaders.end(), [&](const auto& ph) {
+                    return ph.Type == PT_LOAD && (ph.Flags & PF_W) != 0 && rOffset >= ph.MappedAddress
+                        && ph.MemorySize >= 8 && rOffset - ph.MappedAddress <= ph.MemorySize - 8;
+                });
+                if (!writable)
+                    throw RelinkerException("IRELATIVE target is outside writable memory", rOffset);
+                requireDistinctResolverSlot(rOffset, 8);
+                resolverSlots.insert(rOffset);
+                (plt ? pltResolvers : dataResolvers).emplace_back(rOffset, rAddend);
+                continue;
+            }
+
             validationPolicy->ValidateRelocationTypeSupported(relType, pos);
 
             if (plt && relType != R_X86_64_JUMP_SLOT)
                 throw RelinkerException("Unsupported PLT relocation type", pos);
+            if (plt && !pltResolvers.empty())
+                throw RelinkerException("IRELATIVE PLT relocations must follow all JUMP_SLOT entries", pos);
 
             if (relType == R_X86_64_NONE)
                 continue;
@@ -540,6 +584,10 @@ RelinkResult RelinkerPipeline::Relink() {
 
     extractRela(dynRelaOffset, dynRelaSize, false);
     extractRela(dynJmpRelOffset, dynJmpRelSize, true);
+    const ByteCount jumpSlotTableSize = dynJmpRelSize - pltResolvers.size() * relaEntSize;
+    const bool irelativeRequiresEagerBinding = !dataResolvers.empty() && jumpSlotTableSize != 0
+        && (hasTag(DT_BIND_NOW) || (hasTag(DT_FLAGS) && (getTagValue(DT_FLAGS) & DF_BIND_NOW) != 0)
+            || (hasTag(DT_FLAGS_1) && (getTagValue(DT_FLAGS_1) & DF_1_NOW) != 0));
     if (ignoredGlobDatAddends != 0) {
         std::ostringstream message;
         message << "GLOB_DAT addends ignored per the x86-64 psABI: " << ignoredGlobDatAddends << "\n";
@@ -567,7 +615,7 @@ RelinkResult RelinkerPipeline::Relink() {
     std::vector<std::vector<ReplacedPltStub>> replacedStubs;
     for (const auto& [segment, segmentVAddr, segmentFileOffset] : executableSegments) {
         static_cast<void>(segmentFileOffset);
-        for (const auto& stub : replacedStubs.emplace_back(FindReplacedPltStubs(segment, segmentVAddr, gotVAddr, dynJmpRelSize))) {
+        for (const auto& stub : replacedStubs.emplace_back(FindReplacedPltStubs(segment, segmentVAddr, gotVAddr, jumpSlotTableSize))) {
             const auto import = std::find_if(nidRefs.begin(), nidRefs.end(), [&](const NidReference& reference) { return reference.RelocationTypeValue == R_X86_64_JUMP_SLOT && reference.RelocationAddress == stub.GotEntry; });
             const std::string_view name = import == nidRefs.end() ? std::string_view{} : std::string_view{import->Nid};
             progress.Message(DescribeReplacedPltStub(stub, {}, name.substr(0, name.find('#'))));
@@ -761,7 +809,7 @@ RelinkResult RelinkerPipeline::Relink() {
 
     auto dynamicRefs = nidRefs;
     std::vector<RelinkPatch> patches;
-    auto pltCount = static_cast<std::uint32_t>(dynJmpRelSize / relaEntSize);
+    auto pltCount = static_cast<std::uint32_t>(jumpSlotTableSize / relaEntSize);
     if (unusedFilterLevel == 2) {
         auto compacted = UnusedNidFilter::CompactPlt(originalNidRefs, nidRefs, textSection, textVAddr, elfReader->TranslateVirtualAddress(textVAddr), dynJmpRelOffset);
         dynamicRefs = std::move(compacted.References);
@@ -770,6 +818,7 @@ RelinkResult RelinkerPipeline::Relink() {
         pltCount = compacted.SlotCount;
     }
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
+    dynSection.IrelativeRequiresEagerBinding = irelativeRequiresEagerBinding;
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
         if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) dynSection.UnmatchedImportModules.insert(std::move(declared));
@@ -838,6 +887,19 @@ RelinkResult RelinkerPipeline::Relink() {
     extractLocal(dynJmpRelOffset, dynJmpRelSize, true);
     for (const auto& [target, addend] : relrRelocations)
         appendRela(dynSection.RelaData, target, R_X86_64_RELATIVE, static_cast<std::int64_t>(addend));
+    if (!resolverSlots.empty()) {
+        for (const auto* table : {&dynSection.RelaData, &dynSection.RelaPltData}) {
+            for (std::size_t off = 0; off < table->size(); off += relaEntSize) {
+                const auto type = static_cast<std::uint32_t>(Io::ReadU64(*table, off + 8));
+                const auto width = type == R_X86_64_PC32 || type == R_X86_64_32 ? 4 : 8;
+                requireDistinctResolverSlot(Io::ReadU64(*table, off), width);
+            }
+        }
+        for (const auto& [target, resolver] : dataResolvers)
+            appendRela(dynSection.RelaData, target, R_X86_64_IRELATIVE, resolver);
+        for (const auto& [target, resolver] : pltResolvers)
+            appendRela(dynSection.RelaPltData, target, R_X86_64_IRELATIVE, resolver);
+    }
 
     std::vector<CallRegistryEntry> entries;
     entries.reserve(nidRefs.size());

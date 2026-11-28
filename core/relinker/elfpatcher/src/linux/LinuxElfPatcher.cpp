@@ -441,6 +441,8 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         throw Domain::RelinkerException("Linux target does not support --windows-diagnostics");
     if (_fixedBase && lazyBinding)
         throw Domain::RelinkerException("A fixed Linux base requires eager binding; --lazy-binding is incompatible");
+    if (dynSection.IrelativeRequiresEagerBinding && lazyBinding)
+        throw Domain::RelinkerException("IRELATIVE data resolvers require the input's eager binding; --lazy-binding is incompatible");
     if (_traceImports && lazyBinding)
         throw Domain::RelinkerException("--trace-imports conflicts with --lazy-binding");
     if (_traceImports && std::find(dynSection.NeededLibraries.begin(), dynSection.NeededLibraries.end(), "libc.prx") == dynSection.NeededLibraries.end())

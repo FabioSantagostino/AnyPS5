@@ -115,6 +115,7 @@ struct SysVDynamicSection {
     std::set<VirtualAddress> NamedImports;
     std::set<std::string> UnmatchedImportModules;
     std::vector<std::string> NeededLibraries;
+    bool IrelativeRequiresEagerBinding = false;
 };
 
 struct CallRegistryEntry {
