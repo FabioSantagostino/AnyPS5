@@ -1,4 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Module/ModuleArgs.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <atomic>
@@ -24,6 +26,10 @@ std::atomic<bool> waiterObserved{false};
 std::atomic<unsigned> waiterReturns{0};
 const char* modulePath = nullptr;
 std::int32_t reentrantHandle = -1;
+const char* nestedPath = nullptr;
+constexpr std::uint32_t nestedPayload = 0x10203040;
+std::int32_t nestedHandle = -1;
+int nestedResult = -1;
 void Require(bool ok, const std::source_location& where = std::source_location::current()) {
     if (ok) return;
     std::fprintf(stderr, "guest_runtime_lifecycle: failed at %u\n", where.line());
@@ -49,6 +55,14 @@ extern "C" void APS5_VABI RecordArgs(std::size_t args, const void* argp) {
         reentrantHandle = sceKernelLoadStartModule(modulePath, 0, nullptr, 0, nullptr, nullptr);
         Require(reentrantHandle > 0 && count.load() == 1);
     }
+    if (index == 1 && nestedPath) {
+        Require(args == 0xa1 && argp == nullptr);
+        const auto before = *static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch());
+        Require(before.args == events[0].args && before.argp == events[0].argp);
+        nestedHandle = sceKernelLoadStartModule(nestedPath, sizeof(nestedPayload), &nestedPayload, 0, nullptr, &nestedResult);
+        const auto after = *static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch());
+        Require(after.args == before.args && after.argp == before.argp);
+    }
     if (index == 0 && concurrent) {
         entered.store(true, std::memory_order_release);
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -59,7 +73,35 @@ extern "C" void APS5_VABI RecordArgs(std::size_t args, const void* argp) {
     }
 }
 
+static void CheckNestedInitializer(const char* outerPath, const char* innerPath, bool innerExists) {
+    nestedPath = innerPath;
+    const std::uint64_t payload = 0xfeed0123;
+    int result = -1;
+    const auto outerHandle = sceKernelLoadStartModule(outerPath, sizeof(payload), &payload, 0, nullptr, &result);
+    std::fprintf(stderr, "outer result=%x inner result=%x\n", result, nestedResult);
+    Require(outerHandle > 0 && events[0].args == sizeof(payload) && events[0].argp == &payload);
+    if (innerExists) {
+        Require(nestedHandle > 0 && outerHandle != nestedHandle);
+        Require(count.load() == 3 && events[2].args == sizeof(nestedPayload) && events[2].argp == &nestedPayload);
+        Require(nestedResult == 0x6b28);
+        Require(sceKernelStopUnloadModule(nestedHandle, 0, nullptr, 0, nullptr, nullptr) == 0);
+    } else {
+        Require(nestedHandle == SCE_KERNEL_ERROR_ENOENT && nestedResult == 0);
+        Require(count.load() == 2);
+    }
+    Require(sceKernelStopUnloadModule(outerHandle, 0, nullptr, 0, nullptr, nullptr) == 0);
+    const unsigned outerFini = innerExists ? 3 : 2;
+    Require(count.load() == outerFini + 2 && events[outerFini].args == 0xf1 && events[outerFini + 1].args == 0xfe);
+    Require(result == 0x5a17);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 4) {
+        const bool innerExists = std::strcmp(argv[2], "nested-initializer") == 0;
+        Require(innerExists || std::strcmp(argv[2], "nested-missing") == 0);
+        CheckNestedInitializer(argv[1], argv[3], innerExists);
+        return 0;
+    }
     Require(argc == 3);
     concurrent = std::strcmp(argv[2], "concurrent") == 0;
     reentrant = std::strcmp(argv[2], "reentrant") == 0;

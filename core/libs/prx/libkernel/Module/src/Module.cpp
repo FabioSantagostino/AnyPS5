@@ -311,6 +311,23 @@ namespace {
 thread_local PendingModuleArgs pendingModuleArgs;
 thread_local int pendingModuleInitResult = 0;
 
+class ModuleStartScope {
+public:
+    explicit ModuleStartScope(PendingModuleArgs args) {
+        pendingModuleArgs = args;
+        pendingModuleInitResult = 0;
+    }
+
+    ~ModuleStartScope() {
+        pendingModuleArgs = previousArgs;
+        pendingModuleInitResult = previousResult;
+    }
+
+private:
+    const PendingModuleArgs previousArgs = pendingModuleArgs;
+    const int previousResult = pendingModuleInitResult;
+};
+
 bool StoreModuleResult(int* result, int value) {
     const int savedErrno = errno;
     const bool stored = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
@@ -338,13 +355,14 @@ KernelModule APS5_VABI sceKernelLoadStartModule(const char* module_file_name, si
  if (!module_file_name) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
  std::string guestPath;
  if (CopyGuestPath_nid_no_patch(module_file_name, guestPath)) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
- pendingModuleArgs = {args, argp};
- pendingModuleInitResult = 0;
- const auto systemLibrary = SystemLibraryPath(guestPath);
- void* handle = dlopen_nid_postfix(systemLibrary ? systemLibrary->c_str() : guestPath.c_str(), kRtldNow);
- const int started = pendingModuleInitResult;
- pendingModuleArgs = {};
- pendingModuleInitResult = 0;
+ void* handle;
+ int started;
+ {
+  const ModuleStartScope start({args, argp});
+  const auto systemLibrary = SystemLibraryPath(guestPath);
+  handle = dlopen_nid_postfix(systemLibrary ? systemLibrary->c_str() : guestPath.c_str(), kRtldNow);
+  started = pendingModuleInitResult;
+ }
  if (res) StoreModuleResult(res, started);
  if (!handle) return static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
  return static_cast<KernelModule>(reinterpret_cast<intptr_t>(handle));

@@ -50,6 +50,21 @@ def main():
         for mode in ("never-start", "start", "zero-start", "concurrent", "reentrant", "reload"):
             run = subprocess.run([str(executable), "./" + module.name, mode], cwd=module.parent, env=os.environ, capture_output=True, text=True, timeout=10)
             assert run.returncode == 0, (mode, run.returncode, run.stdout, run.stderr)
+        nested = root / "nested"
+        modules = nested / "sce_module"
+        modules.mkdir(parents=True)
+        (modules / "outer.prx").write_bytes(lifecycle_module())
+        (modules / "inner.prx").write_bytes(args_module(0x6b28))
+        source = nested / "main.elf"
+        source.write_bytes(main_fixture())
+        run = subprocess.run([str(relinker), "--rpath", str(libraries), str(source), str(nested / "app.elf")],
+                             capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, (run.stdout, run.stderr)
+        for mode, inner in (("nested-initializer", "./inner.prx.guest.prx"),
+                            ("nested-missing", "./missing.prx.guest.prx")):
+            run = subprocess.run([str(executable), "./outer.prx.guest.prx", mode, inner],
+                                 cwd=nested / "app0/sce_module", capture_output=True, text=True, timeout=10)
+            assert run.returncode == 0, (mode, run.returncode, run.stdout, run.stderr)
     print("Runtime module initialization and finalization passed")
 
 

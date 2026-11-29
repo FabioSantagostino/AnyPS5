@@ -21,7 +21,7 @@ GETTER = '__aps5_get_pending_module_args_nid_no_patch'
 SETTER = '__aps5_set_module_init_result_nid_no_patch'
 
 
-def args_module():
+def args_module(result=RETURNED):
     image = bytearray(0x3000)
     image[:16] = b'\x7fELF\x02\x01\x01' + bytes(9)
     struct.pack_into('<HHIQQQIHHHHHH', image, 16,
@@ -43,7 +43,7 @@ def args_module():
     struct.pack_into('<QQq', image, 0x2700, 0x2820, (1 << 32) | 6, 0)
     image[0x1000:0x1006] = b'\xb8\x2a\0\0\0\xc3'
     code = b'\x48\x83\xec\x08\xff\x15' + struct.pack('<i', 0x2820 - 0x101a)
-    code += b'\x48\x83\xc4\x08\xb8' + struct.pack('<I', RETURNED) + b'\xc3'
+    code += b'\x48\x83\xc4\x08\xb8' + struct.pack('<I', result) + b'\xc3'
     image[0x1010:0x1010 + len(code)] = code
     return image
 
