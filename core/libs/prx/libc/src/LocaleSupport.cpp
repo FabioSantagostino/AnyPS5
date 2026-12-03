@@ -1391,6 +1391,7 @@ std::uint64_t _ZNSt8__sce_v27num_getIwNS_19istreambuf_iteratorIwNS_11char_traits
 std::uint64_t _ZNSt8__sce_v27num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v28numpunctIwE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v27codecvtIcc9_MbstatetE2idE_nid_postfix = 0;
+std::int64_t _ZNSt8__sce_v27_BADOFFE_nid_postfix = -1;
 std::uint64_t _ZNSt8__sce_v27collateIcE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v27collateIwE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v28messagesIcE2idE_nid_postfix = 0;
@@ -1518,6 +1519,7 @@ namespace {
 
 constexpr std::size_t SceV2FlagsOffset = 0x18;
 constexpr std::size_t SceV2PrecisionOffset = 0x20;
+constexpr std::size_t SceV2WidthOffset = 0x28;
 
 std::uint32_t SceV2Flags(const GuestLocale::SceV2IosBase* stream) {
     std::uint32_t flags;
@@ -1552,6 +1554,11 @@ void APS5_VABI SetSceV2Precision_nid_no_patch(GuestLocale::SceV2IosBase* stream,
     std::memcpy(reinterpret_cast<unsigned char*>(stream) + SceV2PrecisionOffset, &precision, sizeof(precision));
 }
 
+void APS5_VABI SetSceV2Width_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t width) {
+    if (stream == nullptr) throw std::invalid_argument("setw: null stream");
+    std::memcpy(reinterpret_cast<unsigned char*>(stream) + SceV2WidthOffset, &width, sizeof(width));
+}
+
 }
 
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v213resetiosflagsEi_nid_postfix(std::int32_t mask) {
@@ -1568,6 +1575,10 @@ SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v27setbaseEi_nid_postfix(std::int32
 
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v212setprecisionEx_nid_postfix(std::int64_t precision) {
     return {&SetSceV2Precision_nid_no_patch, static_cast<std::uint64_t>(precision)};
+}
+
+SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v24setwEx_nid_postfix(std::int64_t width) {
+    return {&SetSceV2Width_nid_no_patch, static_cast<std::uint64_t>(width)};
 }
 
 void APS5_VABI _ZNSt8__sce_v215_Facet_RegisterEPNS_11_Facet_baseE_nid_postfix(GuestLocale::Facet* facet) {

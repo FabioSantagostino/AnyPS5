@@ -16,6 +16,7 @@ struct Case {
     std::uint64_t returned;
     std::uint32_t resultFlags;
     std::uint64_t resultPrecision;
+    std::uint64_t resultWidth = 0x6666666666666666ULL;
 };
 
 const Case Cases[] = {
@@ -38,6 +39,9 @@ const Case Cases[] = {
     {"setprecision 0", 3, 0LL, 0x1234u, 0x0ULL, 0x1234u, 0x0ULL},
     {"setprecision -1", 3, -1LL, 0x1234u, 0xffffffffffffffffULL, 0x1234u, 0xffffffffffffffffULL},
     {"setprecision above 32 bits", 3, 1250999896491LL, 0x1234u, 0x123456789abULL, 0x1234u, 0x123456789abULL},
+    {"setw 0", 4, 0LL, 0x1234u, 0x0ULL, 0x1234u, 0x5555555555555555ULL, 0x0ULL},
+    {"setw -1", 4, -1LL, 0x1234u, 0xffffffffffffffffULL, 0x1234u, 0x5555555555555555ULL, 0xffffffffffffffffULL},
+    {"setw above 32 bits", 4, 1250999896491LL, 0x1234u, 0x123456789abULL, 0x1234u, 0x5555555555555555ULL, 0x123456789abULL},
 };
 
 SceV2StreamManipulator Make(int kind, std::int64_t argument) {
@@ -45,13 +49,18 @@ SceV2StreamManipulator Make(int kind, std::int64_t argument) {
     case 0: return _ZNSt8__sce_v213resetiosflagsEi_nid_postfix(static_cast<std::int32_t>(argument));
     case 1: return _ZNSt8__sce_v211setiosflagsEi_nid_postfix(static_cast<std::int32_t>(argument));
     case 2: return _ZNSt8__sce_v27setbaseEi_nid_postfix(static_cast<std::int32_t>(argument));
-    default: return _ZNSt8__sce_v212setprecisionEx_nid_postfix(argument);
+    case 3: return _ZNSt8__sce_v212setprecisionEx_nid_postfix(argument);
+    default: return _ZNSt8__sce_v24setwEx_nid_postfix(argument);
     }
 }
 
 }
 
 int main() {
+    if (_ZNSt8__sce_v27_BADOFFE_nid_postfix != -1) {
+        std::fputs("sce v2 bad stream offset is not -1\n", stderr);
+        return EXIT_FAILURE;
+    }
     for (const auto& entry : Cases) {
         std::uint64_t words[9];
         for (int i = 0; i < 9; ++i) words[i] = 0x1111111111111111ULL * static_cast<std::uint64_t>(i + 1);
@@ -65,9 +74,9 @@ int main() {
         std::memcpy(&flags, bytes + 0x18, sizeof(flags));
         std::memcpy(&high, bytes + 0x1c, sizeof(high));
         std::memcpy(&precision, bytes + 0x20, sizeof(precision));
-        bool untouched = high == 0x44444444u;
+        bool untouched = high == 0x44444444u && words[5] == entry.resultWidth;
         for (int i = 0; i < 9; ++i)
-            if (i != 3 && i != 4 && words[i] != 0x1111111111111111ULL * static_cast<std::uint64_t>(i + 1)) untouched = false;
+            if (i != 3 && i != 4 && i != 5 && words[i] != 0x1111111111111111ULL * static_cast<std::uint64_t>(i + 1)) untouched = false;
         bool nullThrows = false;
         try {
             manipulator.function(nullptr, manipulator.argument);
@@ -75,8 +84,9 @@ int main() {
             nullThrows = true;
         }
         if (manipulator.argument == entry.returned && flags == entry.resultFlags && precision == entry.resultPrecision && untouched && nullThrows) continue;
-        std::fprintf(stderr, "sce v2 iomanip: %s: argument %llx flags %x precision %llx\n", entry.label,
-            static_cast<unsigned long long>(manipulator.argument), flags, static_cast<unsigned long long>(precision));
+        std::fprintf(stderr, "sce v2 iomanip: %s: argument %llx flags %x precision %llx width %llx\n", entry.label,
+            static_cast<unsigned long long>(manipulator.argument), flags, static_cast<unsigned long long>(precision),
+            static_cast<unsigned long long>(words[5]));
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
